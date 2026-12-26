@@ -31,6 +31,7 @@ def order_view(db, order_id):
               "pickup": {"lat": row["pickup_lat"], "lng": row["pickup_lng"]},
               "dropoff": {"lat": row["drop_lat"], "lng": row["drop_lng"]},
               "promised_at": row["promised_at"]}
+    result.update(metadata(db, order_id))
     rider = db.execute("SELECT * FROM riders WHERE id=?", (row["rider_id"],)).fetchone()
     now = time.time()
     if rider and rider["lat"] is not None:
@@ -51,12 +52,107 @@ def publish(db, order_id):
     db.execute("INSERT INTO events(order_id,payload) VALUES (?,?)", (order_id, payload))
 
 
+def surge_multiplier(ready_orders, available_riders):
+    ratio = ready_orders / max(available_riders, 1)
+    return min(2.0, round(1.0 + (ratio - 1.5) * 0.25, 2)) if ratio > 1.5 else 1.0
+
+
+def route_for_pair(first, second, rider_lat, rider_lng):
+    def stop(order, kind):
+        prefix = "pickup" if kind == "pickup" else "drop"
+        return {"order_id": order["id"], "type": kind,
+                "lat": order[prefix + "_lat"], "lng": order[prefix + "_lng"]}
+
+    pickup1, drop1 = stop(first, "pickup"), stop(first, "dropoff")
+    pickup2, drop2 = stop(second, "pickup"), stop(second, "dropoff")
+    picked = first["status"] == "PICKED_UP"
+    if distance(pickup1["lat"], pickup1["lng"], pickup2["lat"], pickup2["lng"]) > 1.5:
+        return None
+    stops = [drop1, pickup2, drop2] if picked else [pickup1, drop1, pickup2, drop2]
+
+    def leg(a, b):
+        return distance(a["lat"], a["lng"], b["lat"], b["lng"])
+
+    origin = {"lat": rider_lat, "lng": rider_lng}
+    baseline = (leg(origin, drop1) if picked else leg(pickup1, drop1)) + leg(pickup2, drop2)
+    from itertools import permutations
+    best, best_length = None, float("inf")
+    for route in permutations(stops):
+        if route.index(pickup2) > route.index(drop2):
+            continue
+        if not picked and route.index(pickup1) > route.index(drop1):
+            continue
+        length = sum(leg(a, b) for a, b in zip(route, route[1:]))
+        if picked:
+            length += leg(origin, route[0])
+        if length < best_length:
+            best, best_length = route, length
+    if best is None or best_length - baseline > 2.0 + 1e-9:
+        return None
+    return list(best)
+
+
+def metadata(db, order_id):
+    row = db.execute("SELECT payload FROM dispatch_metadata WHERE order_id=?", (order_id,)).fetchone()
+    return json.loads(row["payload"]) if row else {}
+
+
+def save_metadata(db, order_id, data):
+    db.execute("INSERT INTO dispatch_metadata(order_id,payload) VALUES (?,?) "
+               "ON CONFLICT(order_id) DO UPDATE SET payload=excluded.payload",
+               (order_id, json.dumps(data, separators=(",", ":"))))
+
+
+def offer_view(db, row):
+    return {**dict(row), **metadata(db, row["order_id"])}
+
+
+def rider_pair(db, rider, order, active=None):
+    if active is None:
+        active = db.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",
+                            (rider["id"],)).fetchall()
+    if not active:
+        return True, None, None
+    if len(active) != 1 or rider["capacity"] < 2:
+        return False, None, None
+    route = route_for_pair(active[0], order, rider["lat"], rider["lng"])
+    return route is not None, route, active[0]["id"]
+
+
+def local_surge(order, ready, riders):
+    lat, lng = order["pickup_lat"], order["pickup_lng"]
+    demand = sum(distance(lat, lng, o["pickup_lat"], o["pickup_lng"]) <= RADIUS_KM for o in ready)
+    supply = sum(r["used"] < r["capacity"] and distance(lat, lng, r["lat"], r["lng"]) <= RADIUS_KM
+                 for r in riders)
+    return surge_multiplier(demand, supply)
+
+
+def available_riders(db, now):
+    return db.execute("""
+        SELECT r.*,
+            (SELECT count(*) FROM orders o WHERE o.rider_id=r.id AND o.status IN ('READY','PICKED_UP')) +
+            (SELECT count(*) FROM offers f WHERE f.rider_id=r.id AND f.state='pending' AND f.expires>?) AS used
+        FROM riders r WHERE r.seen>? AND r.lat IS NOT NULL
+    """, (now, now - ONLINE_SECONDS)).fetchall()
+
+
 def dispatch_one(store, now=None):
-    now = time.time() if now is None else now
     with store.connection(True) as db:
-        job = db.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 1", (now,)).fetchone()
-        if not job:
+        now = time.time() if now is None else now
+        jobs = db.execute("""
+            SELECT j.order_id,j.due,o.* FROM jobs j JOIN orders o ON o.id=j.order_id
+            WHERE j.due<=? ORDER BY j.due
+        """, (now,)).fetchall()
+        if not jobs:
             return False
+        ready = db.execute("SELECT * FROM orders WHERE status='READY' AND rider_id IS NULL").fetchall()
+        riders = available_riders(db, now)
+        scores = {}
+        for job in jobs:
+            point = (job["pickup_lat"], job["pickup_lng"])
+            if point not in scores:
+                scores[point] = local_surge(job, ready, riders)
+        job = max(jobs, key=lambda j: (scores[(j["pickup_lat"], j["pickup_lng"])], -j["due"]))
         oid = job["order_id"]
         db.execute("DELETE FROM jobs WHERE order_id=?", (oid,))
         order = db.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
@@ -68,31 +164,34 @@ def dispatch_one(store, now=None):
             return True
         if pending:
             db.execute("UPDATE offers SET state='expired' WHERE id=?", (pending["id"],))
-        lat, lng = order["pickup_lat"], order["pickup_lng"]
-        delta = RADIUS_KM / 110.0
-        # Latitude bounds remain valid across the antimeridian and at the poles.
-        riders = db.execute("""
-            SELECT r.*,
-                (SELECT count(*) FROM orders o WHERE o.rider_id=r.id AND o.status IN ('READY','PICKED_UP')) +
-                (SELECT count(*) FROM offers f WHERE f.rider_id=r.id AND f.state='pending' AND f.expires>?) AS used,
-                (SELECT max(f.created) FROM offers f WHERE f.order_id=? AND f.rider_id=r.id) AS last_offer
-            FROM rider_geo g JOIN riders r ON r.rid=g.rid
-            WHERE g.max_lat>=? AND g.min_lat<=? AND r.seen>?
-        """, (now, oid, lat-delta, lat+delta, now-ONLINE_SECONDS)).fetchall()
+            db.execute("DELETE FROM dispatch_metadata WHERE order_id=?", (oid,))
+        active_by_rider = {}
+        for active in db.execute("SELECT * FROM orders WHERE rider_id IS NOT NULL AND status IN ('READY','PICKED_UP')"):
+            active_by_rider.setdefault(active["rider_id"], []).append(active)
+        history = {row["rider_id"]: row["last"] for row in db.execute(
+            "SELECT rider_id,max(created) AS last FROM offers WHERE order_id=? GROUP BY rider_id", (oid,))}
         candidates = []
         for rider in riders:
-            km = distance(lat, lng, rider["lat"], rider["lng"])
-            if rider["used"] < rider["capacity"] and km <= RADIUS_KM:
-                candidates.append((rider["last_offer"] or 0, km, rider["id"]))
+            km = distance(order["pickup_lat"], order["pickup_lng"], rider["lat"], rider["lng"])
+            if rider["used"] >= rider["capacity"] or km > RADIUS_KM:
+                continue
+            allowed, route, paired_id = rider_pair(db, rider, order, active_by_rider.get(rider["id"], []))
+            if not allowed:
+                continue
+            last = history.get(rider["id"], 0)
+            candidates.append((last, km, rider["id"], route, paired_id))
         if not candidates:
             enqueue(db, oid, now + 3)
             return True
-        # Try riders not previously offered this order first, then oldest attempts.
         fresh = [c for c in candidates if not c[0]]
         chosen = min(fresh, key=lambda c: c[1]) if fresh else min(candidates, key=lambda c: (c[0], c[1]))
         if not fresh and now - chosen[0] < OFFER_SECONDS:
             enqueue(db, oid, chosen[0] + OFFER_SECONDS)
             return True
+        details = {"surge_multiplier": scores[(order["pickup_lat"], order["pickup_lng"])]}
+        if chosen[3]:
+            details.update(batched=True, route_stops=chosen[3])
+        save_metadata(db, oid, details)
         expires = now + OFFER_SECONDS
         db.execute("INSERT INTO offers VALUES (?,?,?,?,?,?)",
                    (identifier(), oid, chosen[2], "pending", now, expires))
@@ -114,9 +213,26 @@ def accept(store, rider_id, offer_id):
             return None
         if order["status"] != "READY" or order["rider_id"]:
             return None
+        allowed, route, paired_id = rider_pair(db, rider, order)
+        if not allowed:
+            db.execute("UPDATE offers SET state='expired' WHERE id=?", (offer_id,))
+            db.execute("DELETE FROM dispatch_metadata WHERE order_id=?", (order["id"],))
+            enqueue(db, order["id"], now)
+            return None
+        details = metadata(db, order["id"])
+        details.pop("batched", None)
+        details.pop("route_stops", None)
+        if route:
+            details.update(batched=True, route_stops=route)
+            previous = metadata(db, paired_id)
+            previous.update(batched=True, route_stops=route)
+            save_metadata(db, paired_id, previous)
+        save_metadata(db, order["id"], details)
         db.execute("UPDATE offers SET state='accepted' WHERE id=?", (offer_id,))
         db.execute("UPDATE orders SET rider_id=?,updated=? WHERE id=?", (rider_id, now, order["id"]))
         db.execute("DELETE FROM jobs WHERE order_id=?", (order["id"],))
+        if paired_id:
+            publish(db, paired_id)
         publish(db, order["id"])
         return order_view(db, order["id"])
 

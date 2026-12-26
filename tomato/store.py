@@ -59,6 +59,9 @@ class Store:
                     ON offers(order_id) WHERE state='pending';
                 CREATE INDEX IF NOT EXISTS rider_offers ON offers(rider_id,state,expires);
                 CREATE INDEX IF NOT EXISTS offer_history ON offers(order_id,created);
+                CREATE TABLE IF NOT EXISTS dispatch_metadata (
+                    order_id TEXT PRIMARY KEY REFERENCES orders(id), payload TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS jobs (
                     order_id TEXT PRIMARY KEY REFERENCES orders(id), due REAL NOT NULL
                 );

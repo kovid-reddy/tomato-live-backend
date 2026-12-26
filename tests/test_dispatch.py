@@ -202,3 +202,32 @@ class DispatchTests(unittest.TestCase):
                 accepted = client.post(f"/api/orders/{oid}/status", json={"status": "ACCEPTED"}, headers=rest_headers)
                 self.assertEqual(accepted.status_code, 200)
                 self.assertEqual(accepted.json()["status"], "ACCEPTED")
+
+
+class BonusDispatchTests(unittest.TestCase):
+    def pair(self, id, pickup_lat, pickup_lng, drop_lat, drop_lng):
+        return {"id": id, "status": "READY", "pickup_lat": pickup_lat, "pickup_lng": pickup_lng,
+                "drop_lat": drop_lat, "drop_lng": drop_lng}
+
+    def test_batch_detour_limits(self):
+        first = self.pair("one", 0, 0, 0, .05)
+        far_pickup = self.pair("two", .02, 0, 0, .05)
+        opposite_drop = self.pair("two", .001, 0, 0, -.05)
+        self.assertIsNone(dispatch.route_for_pair(first, far_pickup, 0, 0))
+        self.assertIsNone(dispatch.route_for_pair(first, opposite_drop, 0, 0))
+
+    def test_batch_route_respects_pickup_before_dropoff(self):
+        first = self.pair("one", 0, 0, 0, .02)
+        second = self.pair("two", .001, 0, .001, .019)
+        route = dispatch.route_for_pair(first, second, 0, 0)
+        self.assertIsNotNone(route)
+        positions = {(stop["order_id"], stop["type"]): i for i, stop in enumerate(route)}
+        self.assertEqual(len(positions), 4)
+        for order_id in ("one", "two"):
+            self.assertLess(positions[(order_id, "pickup")], positions[(order_id, "dropoff")])
+
+    def test_surge_multiplier(self):
+        self.assertEqual(dispatch.surge_multiplier(3, 2), 1.0)
+        self.assertEqual(dispatch.surge_multiplier(8, 4), 1.12)
+        self.assertEqual(dispatch.surge_multiplier(10, 1), 2.0)
+        self.assertEqual(dispatch.surge_multiplier(2, 0), 1.12)

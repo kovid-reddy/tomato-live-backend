@@ -189,7 +189,8 @@ def create_app(path=None):
             rows = db.execute("""SELECT id AS offer_id,order_id FROM offers
                 WHERE rider_id=? AND state='pending' AND expires>? ORDER BY created""",
                 (rider_id, time.time())).fetchall()
-        return {"offers": [dict(row) for row in rows]}
+        with store.connection() as db:
+            return {"offers": [dispatch.offer_view(db, row) for row in rows]}
 
     @app.post("/api/riders/{rider_id}/offers/{offer_id}/accept")
     def accept_offer(rider_id: str, offer_id: str, request: Request):

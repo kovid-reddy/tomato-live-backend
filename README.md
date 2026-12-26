@@ -44,3 +44,14 @@ All 8 tests cover idempotency, state transitions, concurrent dispatch/accept loc
 
 * Used AI coding assistance to accelerate boilerplate implementation of FastAPI auth/role checks, HMAC webhook verification, unit tests, and architecture documentation.
 * All endpoints, concurrency invariants, and live deployment behavior were verified locally via `unittest` and against the live Render deployment.
+
+## Bonus Features
+
+Dispatch can batch two orders when their pickups are within 1.5 km and the
+shortest pickup-before-dropoff route adds at most 2 km compared with separate
+trips. The order and rider-offers responses expose `batched` and `route_stops`
+when a pair is proposed or accepted.
+
+Ready orders are prioritized by the local ratio of ready orders to available
+online riders. The optional `surge_multiplier` appears in order and offer
+responses. It is dispatch metadata and does not change the order total.
