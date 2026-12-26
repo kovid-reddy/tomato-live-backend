@@ -1,14 +1,26 @@
 import concurrent.futures
+import hashlib
+import hmac
+import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from tomato import dispatch, orders
+from tomato import auth, dispatch, orders
 from tomato.api import create_app
 from tomato.store import Store
+
+
+def sign_webhook(secret: str, raw_body: bytes, timestamp: int | None = None) -> str:
+    ts = int(time.time()) if timestamp is None else timestamp
+    signed = f"{ts}.".encode("utf-8") + raw_body
+    sig = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
 
 
 class DispatchTests(unittest.TestCase):
@@ -70,7 +82,7 @@ class DispatchTests(unittest.TestCase):
         dispatch.dispatch_one(self.store)
         with self.store.connection(True) as db:
             first = db.execute("SELECT * FROM offers WHERE order_id=?", (oid,)).fetchone()
-            db.execute("UPDATE offers SET expires=? WHERE id=?", (time.time()-1, first["id"]))
+            db.execute("UPDATE offers SET expires=? WHERE id=?", (time.time() - 1, first["id"]))
             db.execute("UPDATE jobs SET due=0 WHERE order_id=?", (oid,))
         self.assertEqual(first["rider_id"], "near")
         self.assertIsNone(dispatch.accept(self.store, "near", first["id"]))
@@ -98,14 +110,95 @@ class DispatchTests(unittest.TestCase):
             self.assertFalse(dispatch.order_view(db, oid)["rider_location"]["online"])
 
     def test_http_contract(self):
+        cust_headers = {"Authorization": f"Bearer {auth.create_token('cust-1', 'customer')}"}
+        rest_headers = {"Authorization": f"Bearer {auth.create_token('rest-1', 'restaurant')}"}
         with TestClient(create_app(self.path)) as client:
             body = {"pickup": {"lat": 1, "lng": 2}, "dropoff": {"lat": 2, "lng": 3}, "total": 100}
-            response = client.post("/api/orders", json=body, headers={"Idempotency-Key": "http"})
+            response = client.post("/api/orders", json=body, headers={**cust_headers, "Idempotency-Key": "http"})
             self.assertEqual(response.status_code, 201)
             oid = response.json()["id"]
-            self.assertEqual(client.get(f"/api/orders/{oid}").json()["status"], "PLACED")
-            self.assertEqual(client.post(f"/api/orders/{oid}/status", json={"status": "READY"}).status_code, 409)
-            self.assertEqual(client.post("/api/orders", json=body).status_code, 422)
-            answer = client.post("/api/support/ask", json={"order_id": oid, "question": "Where is my order?"})
+            self.assertEqual(client.get(f"/api/orders/{oid}", headers=cust_headers).json()["status"], "PLACED")
+            self.assertEqual(client.post(f"/api/orders/{oid}/status", json={"status": "READY"}, headers=rest_headers).status_code, 409)
+            self.assertEqual(client.post("/api/orders", json=body, headers=cust_headers).status_code, 422)
+            answer = client.post("/api/support/ask", json={"order_id": oid, "question": "Where is my order?"}, headers=cust_headers)
             self.assertEqual(answer.json()["status"], "PLACED")
             self.assertEqual(client.get("/docs").status_code, 200)
+            self.assertEqual(client.get("/").status_code, 200)
+
+    def test_auth_and_roles(self):
+        cust1 = {"Authorization": f"Bearer {auth.create_token('cust-1', 'customer')}"}
+        cust2 = {"Authorization": f"Bearer {auth.create_token('cust-2', 'customer')}"}
+        rider1 = {"Authorization": f"Bearer {auth.create_token('rider-1', 'rider')}"}
+        rider2 = {"Authorization": f"Bearer {auth.create_token('rider-2', 'rider')}"}
+        admin = {"Authorization": f"Bearer {auth.create_token('admin-1', 'admin')}"}
+        self.store.rider("rider-1", 2)
+        with TestClient(create_app(self.path)) as client:
+            body = {"pickup": {"lat": 12.9, "lng": 77.6}, "dropoff": {"lat": 12.91, "lng": 77.61}, "total": 250}
+            self.assertEqual(client.post("/api/orders", json=body, headers={"Idempotency-Key": "noauth"}).status_code, 401)
+            self.assertEqual(client.post("/api/orders", json=body, headers={**rider1, "Idempotency-Key": "wrongrole"}).status_code, 403)
+            created = client.post("/api/orders", json=body, headers={**cust1, "Idempotency-Key": "auth-ok"})
+            self.assertEqual(created.status_code, 201)
+            oid = created.json()["id"]
+            self.assertEqual(client.get(f"/api/orders/{oid}", headers=cust2).status_code, 403)
+            self.assertEqual(client.post("/api/riders/rider-1/location", json={"lat": 12.9, "lng": 77.6}, headers=rider2).status_code, 403)
+            self.assertEqual(client.post("/api/riders/rider-1/location", json={"lat": 12.9, "lng": 77.6}, headers=rider1).status_code, 200)
+            self.assertEqual(client.get("/api/ops/delays", headers=cust1).status_code, 403)
+            self.assertEqual(client.get("/api/ops/delays", headers=admin).status_code, 200)
+
+    def test_eval_actors_hook(self):
+        payload = {
+            "riders": 2,
+            "restaurants": 1,
+            "customers": 1,
+            "near": {"lat": 12.97, "lng": 77.59},
+            "rider_capacity": 3,
+        }
+        with mock.patch.dict(os.environ, {"ENABLE_EVAL_HOOK": "false"}):
+            with TestClient(create_app(self.path)) as client:
+                self.assertEqual(client.post("/api/eval/actors", json=payload).status_code, 404)
+        with mock.patch.dict(os.environ, {"ENABLE_EVAL_HOOK": "true"}):
+            with TestClient(create_app(self.path)) as client:
+                res = client.post("/api/eval/actors", json=payload)
+                self.assertEqual(res.status_code, 200)
+                data = res.json()
+                self.assertEqual(len(data["riders"]), 2)
+                self.assertEqual(len(data["restaurants"]), 1)
+                self.assertEqual(len(data["customers"]), 1)
+                self.assertEqual(data["riders"][0]["capacity"], 3)
+                rider_headers = {"Authorization": f"Bearer {data['riders'][0]['token']}"}
+                self.assertEqual(client.get(f"/api/riders/{data['riders'][0]['id']}/offers", headers=rider_headers).status_code, 200)
+
+    def test_payment_webhook_verification_and_replay(self):
+        secret = "whsec_aiopen_r2_test"
+        cust_headers = {"Authorization": f"Bearer {auth.create_token('cust-w', 'customer')}"}
+        rest_headers = {"Authorization": f"Bearer {auth.create_token('rest-w', 'restaurant')}"}
+        with mock.patch.dict(os.environ, {"PAYMENT_WEBHOOK_SECRET": secret}):
+            with TestClient(create_app(self.path)) as client:
+                order_body = {"pickup": {"lat": 12.9, "lng": 77.6}, "dropoff": {"lat": 12.91, "lng": 77.61}, "total": 500}
+                created = client.post("/api/orders", json=order_body, headers={**cust_headers, "Idempotency-Key": "wh-1"})
+                self.assertEqual(created.status_code, 201)
+                oid = created.json()["id"]
+                self.assertEqual(client.post(f"/api/orders/{oid}/status", json={"status": "ACCEPTED"}, headers=rest_headers).status_code, 409)
+
+                event = {"id": "evt_123", "type": "payment.succeeded", "data": {"order_id": oid, "amount": 500}}
+                raw = json.dumps(event).encode("utf-8")
+
+                bad_sig = client.post("/api/payments/webhook", content=raw, headers={"Content-Type": "application/json", "X-Signature": "t=1,v1=deadbeef"})
+                self.assertEqual(bad_sig.status_code, 401)
+
+                stale_sig = sign_webhook(secret, raw, timestamp=int(time.time()) - 600)
+                stale = client.post("/api/payments/webhook", content=raw, headers={"Content-Type": "application/json", "X-Signature": stale_sig})
+                self.assertEqual(stale.status_code, 401)
+
+                valid_sig = sign_webhook(secret, raw)
+                ok = client.post("/api/payments/webhook", content=raw, headers={"Content-Type": "application/json", "X-Signature": valid_sig})
+                self.assertEqual(ok.status_code, 200)
+                self.assertFalse(ok.json()["duplicate"])
+
+                replay = client.post("/api/payments/webhook", content=raw, headers={"Content-Type": "application/json", "X-Signature": valid_sig})
+                self.assertEqual(replay.status_code, 200)
+                self.assertTrue(replay.json()["duplicate"])
+
+                accepted = client.post(f"/api/orders/{oid}/status", json={"status": "ACCEPTED"}, headers=rest_headers)
+                self.assertEqual(accepted.status_code, 200)
+                self.assertEqual(accepted.json()["status"], "ACCEPTED")

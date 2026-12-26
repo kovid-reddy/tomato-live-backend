@@ -13,7 +13,7 @@ class Missing(Exception):
     pass
 
 
-def create(store, key, data):
+def create(store, key, data, customer_id=None, restaurant_id=None):
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
     with store.connection(True) as db:
         old = db.execute("SELECT id,request FROM orders WHERE idem=?", (key,)).fetchone()
@@ -23,17 +23,16 @@ def create(store, key, data):
             return order_view(db, old["id"])
         oid, now = identifier(), time.time()
         db.execute("""INSERT INTO orders(id,idem,request,status,total,pickup_lat,pickup_lng,
-                   drop_lat,drop_lng,created,updated,promised_at)
-                   VALUES (?,?,?,'PLACED',?,?,?,?,?,?,?,?)""",
+                   drop_lat,drop_lng,customer_id,restaurant_id,created,updated,promised_at)
+                   VALUES (?,?,?,'PLACED',?,?,?,?,?,?,?,?,?,?)""",
                    (oid, key, canonical, data["total"], data["pickup"]["lat"],
                     data["pickup"]["lng"], data["dropoff"]["lat"], data["dropoff"]["lng"],
-                    now, now, data.get("promised_at")))
+                    customer_id, restaurant_id, now, now, data.get("promised_at")))
         publish(db, oid)
         return order_view(db, oid)
 
 
 def record_payment(store, event_id, order_id, amount):
-    """Apply an already verified payment event from a trusted integration."""
     with store.connection(True) as db:
         old = db.execute("SELECT * FROM payments WHERE event_id=?", (event_id,)).fetchone()
         if old:

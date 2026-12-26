@@ -16,8 +16,17 @@ class Store:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(riders)")}
             if columns and "online" not in columns:
                 db.execute("ALTER TABLE riders ADD COLUMN online INTEGER NOT NULL DEFAULT 0")
+            order_cols = {row["name"] for row in db.execute("PRAGMA table_info(orders)")}
+            if order_cols and "customer_id" not in order_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN customer_id TEXT")
+            if order_cols and "restaurant_id" not in order_cols:
+                db.execute("ALTER TABLE orders ADD COLUMN restaurant_id TEXT")
             db.executescript("""
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS actors (
+                    id TEXT PRIMARY KEY,
+                    role TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS riders (
                     rid INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
                     capacity INTEGER NOT NULL CHECK(capacity > 0),
@@ -35,6 +44,8 @@ class Store:
                     pickup_lat REAL NOT NULL, pickup_lng REAL NOT NULL,
                     drop_lat REAL NOT NULL, drop_lng REAL NOT NULL,
                     rider_id TEXT REFERENCES riders(id),
+                    customer_id TEXT,
+                    restaurant_id TEXT,
                     created REAL NOT NULL, updated REAL NOT NULL,
                     promised_at REAL
                 );
@@ -82,10 +93,16 @@ class Store:
         finally:
             db.close()
 
+    def actor(self, actor_id, role):
+        with self.connection(True) as db:
+            db.execute("INSERT OR IGNORE INTO actors(id,role) VALUES (?,?)", (actor_id, role))
+
     def rider(self, rider_id, capacity=2):
         with self.connection(True) as db:
             db.execute("INSERT OR IGNORE INTO riders(id,capacity) VALUES (?,?)",
                        (rider_id, capacity))
+            db.execute("INSERT OR IGNORE INTO actors(id,role) VALUES (?,?)",
+                       (rider_id, "rider"))
 
     def location(self, rider_id, lat, lng):
         with self.connection(True) as db:
