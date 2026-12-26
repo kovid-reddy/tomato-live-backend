@@ -44,3 +44,20 @@ All 8 tests cover idempotency, state transitions, concurrent dispatch/accept loc
 
 * Used AI coding assistance to accelerate boilerplate implementation of FastAPI auth/role checks, HMAC webhook verification, unit tests, and architecture documentation.
 * All endpoints, concurrency invariants, and live deployment behavior were verified locally via `unittest` and against the live Render deployment.
+
+## Manual testing playground
+
+The local playground at `/playground/` provides a compact interface for
+creating and retrieving orders, changing order status, sending rider
+locations, listing and accepting offers, and asking support questions.
+Live Tracking and API Response appear together in the desktop sidebar.
+Mobile uses a vertically scrolling layout.
+
+When the local playground files and route are present, start the API with
+`python -m uvicorn tomato.api:app --reload` and open
+[http://127.0.0.1:8000/playground/](http://127.0.0.1:8000/playground/).
+Use a new idempotency key for each new order and reuse the key when retrying
+the same creation request.
+
+The playground files are currently local and are not included in the public
+repository or Render deployment.
