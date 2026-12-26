@@ -201,7 +201,14 @@ def create_app(path=None):
             raise orders.Conflict("Offer is unavailable or expired")
         return result
 
-    @app.get("/api/orders/{order_id}/track")
+    @app.get(
+        "/api/orders/{order_id}/track",
+        response_class=StreamingResponse,
+        responses={200: {
+            "description": "Server-sent order events",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }},
+    )
     async def track(order_id: str, request: Request):
         actor = auth.require_actor(request, roles={"customer", "restaurant", "rider", "admin"}, allow_query=True)
 
